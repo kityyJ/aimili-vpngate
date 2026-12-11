@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import csv
 import ipaddress
 import json
@@ -364,6 +365,305 @@ def normalize_discovery_countries(value: Any) -> list[str]:
             break
     return normalized
 
+class PurityQuotaError(Exception):
+    """A purity data source's free quota is exhausted."""
+
+
+PURITY_CACHE_FILE = DATA_DIR / "purity_cache.json"
+PURITY_CACHE_TTL_SECONDS = 7 * 24 * 3600
+PURITY_BATCH_LIMIT = 20
+PURITY_CACHE_LOCK = threading.Lock()
+
+# Scamalytics (optional, fraud-score based purity source). Credentials
+# come from the welcome email; users can paste them in the panel
+# (网关设置与自检 → IP 纯净度数据源), which stores them in
+# DATA_DIR/scamalytics_config.json, or set the SCAMALYTICS_API_USER /
+# SCAMALYTICS_API_KEY / SCAMALYTICS_API_HOST environment variables for
+# headless deployments. The free plan allows 5,000 credits/month; the
+# local daily cap keeps a margin.
+SCAMALYTICS_API_USER = os.environ.get("SCAMALYTICS_API_USER", "").strip()
+SCAMALYTICS_API_KEY = os.environ.get("SCAMALYTICS_API_KEY", "").strip()
+SCAMALYTICS_API_HOST = os.environ.get("SCAMALYTICS_API_HOST", "api.scamalytics.com").strip() or "api.scamalytics.com"
+SCAMALYTICS_DAILY_LIMIT = 150
+SCAMALYTICS_QUOTA_LOCK = threading.Lock()
+PURITY_QUOTA_FILE = DATA_DIR / "purity_quota.json"
+SCAMALYTICS_CONFIG_FILE = DATA_DIR / "scamalytics_config.json"
+
+
+def scamalytics_settings() -> dict:
+    """Effective Scamalytics settings; the panel-saved config wins.
+
+    Each field falls back independently, so a panel config that only
+    overrides the host still uses the env user/key.
+    """
+    user = SCAMALYTICS_API_USER
+    key = SCAMALYTICS_API_KEY
+    host = SCAMALYTICS_API_HOST
+    source = "env" if (user and key) else "none"
+    saved = read_json(SCAMALYTICS_CONFIG_FILE, {})
+    if isinstance(saved, dict) and saved:
+        panel_creds = bool(str(saved.get("user") or "").strip() or str(saved.get("key") or "").strip())
+        user = str(saved.get("user") or user).strip()
+        key = str(saved.get("key") or key).strip()
+        host = str(saved.get("host") or host).strip() or host
+        if panel_creds and user and key:
+            source = "panel"
+    return {"user": user, "key": key, "host": host, "source": source}
+
+
+def scamalytics_configured() -> bool:
+    settings = scamalytics_settings()
+    return bool(settings["user"] and settings["key"])
+
+
+def mask_secret(value: str) -> str:
+    """Display-safe mask for a secret: bullet run plus the last 4 chars."""
+    if not value:
+        return ""
+    return "••••" + value[-4:] if len(value) > 4 else "••••"
+
+
+def scamalytics_quota_used_today() -> int:
+    today = time.strftime("%Y-%m-%d")
+    data = read_json(PURITY_QUOTA_FILE, {})
+    if isinstance(data, dict) and data.get("date") == today:
+        try:
+            return int(data.get("scamalytics") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def scamalytics_config_response() -> dict[str, Any]:
+    settings = scamalytics_settings()
+    return {
+        "configured": bool(settings["user"] and settings["key"]),
+        "user": settings["user"],
+        "key_masked": mask_secret(settings["key"]),
+        "host": settings["host"],
+        "source": settings["source"],
+        "daily_used": scamalytics_quota_used_today(),
+        "daily_limit": SCAMALYTICS_DAILY_LIMIT,
+    }
+
+
+def purity_entry_fresh(entry: Any, now_ts: int) -> bool:
+    """Whether a cached purity entry can still be trusted.
+
+    Fresh means inside the 7-day TTL. When a Scamalytics key is
+    configured, entries scored by another source count as stale so the
+    panel re-scores them with the fraud-score source instead of keeping
+    the old proxycheck.io scores (whose proxy flag capped most VPNGate
+    nodes at 30).
+    """
+    if not isinstance(entry, dict):
+        return False
+    try:
+        checked_at = int(entry.get("checked_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    if checked_at <= 0 or now_ts - checked_at >= PURITY_CACHE_TTL_SECONDS:
+        return False
+    if scamalytics_configured() and entry.get("source") != "scamalytics":
+        return False
+    return True
+
+
+def _scamalytics_quota_take() -> bool:
+    """Consume one slot of today's local Scamalytics budget."""
+    today = time.strftime("%Y-%m-%d")
+    with SCAMALYTICS_QUOTA_LOCK:
+        count = 0
+        try:
+            if PURITY_QUOTA_FILE.exists():
+                data = json.loads(PURITY_QUOTA_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("date") == today:
+                    count = max(0, int(data.get("scamalytics") or 0))
+        except Exception:
+            count = 0
+        if count >= SCAMALYTICS_DAILY_LIMIT:
+            return False
+        try:
+            DATA_DIR.mkdir(exist_ok=True, parents=True)
+            write_private_text(PURITY_QUOTA_FILE, json.dumps({"date": today, "scamalytics": count + 1}))
+        except Exception:
+            pass
+        return True
+
+
+def purity_label(score: int) -> str:
+    if score >= 90:
+        return "纯净"
+    if score >= 70:
+        return "良好"
+    if score >= 50:
+        return "一般"
+    return "高风险"
+
+
+def load_purity_cache() -> dict:
+    try:
+        if PURITY_CACHE_FILE.exists():
+            data = json.loads(PURITY_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_purity_cache(cache: dict) -> None:
+    try:
+        DATA_DIR.mkdir(exist_ok=True, parents=True)
+        with PURITY_CACHE_LOCK:
+            latest = load_purity_cache()
+            latest.update(cache)
+            write_private_text(PURITY_CACHE_FILE, json.dumps(latest, ensure_ascii=False))
+    except Exception as exc:
+        print(f"[纯净度] 缓存写入失败: {exc}", flush=True)
+
+
+def _purity_http_get_json(url: str, timeout: int = 12) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "aimilivpn-purity/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def check_ip_purity_scamalytics(ip: str) -> dict:
+    """Scamalytics v3 fraud score: purity = 100 - fraud score.
+
+    The fraud score measures abuse history, which discriminates well
+    between VPNGate nodes; proxycheck.io's "seen running a proxy" flag
+    does not (nearly every volunteer node has been seen, so they all
+    capped at 30). The API key travels in the query string, so HTTP
+    errors are re-raised sanitised: the request URL must never leak
+    into a message the panel can display.
+    """
+    if not _scamalytics_quota_take():
+        raise PurityQuotaError("Scamalytics 今日检测额度已用完")
+    settings = scamalytics_settings()
+    url = (
+        f"https://{settings['host']}/v3/{settings['user']}/"
+        f"?key={settings['key']}&ip={ip}"
+    )
+    try:
+        data = _purity_http_get_json(url)
+    except Exception:
+        raise RuntimeError("Scamalytics 查询失败") from None
+    body = data.get("scamalytics") if isinstance(data, dict) else None
+    if not isinstance(body, dict) or body.get("status") != "ok":
+        raise RuntimeError("Scamalytics 返回异常")
+    fraud = body.get("scamalytics_score")
+    fraud = int(fraud) if isinstance(fraud, (int, float)) else 0
+    fraud = max(0, min(100, fraud))
+    score = 100 - fraud
+    proxy_info = body.get("scamalytics_proxy") or {}
+    is_datacenter = bool(proxy_info.get("is_datacenter"))
+    is_vpn = bool(proxy_info.get("is_vpn"))
+    is_resproxy = bool(proxy_info.get("is_resproxy"))
+    if is_datacenter:
+        type_cn = "机房/企业"
+    elif is_vpn:
+        type_cn = "VPN"
+    else:
+        type_cn = "住宅IP"
+    return {
+        "score": score,
+        "label": purity_label(score),
+        "type": type_cn,
+        "risk": fraud,
+        "proxy": is_datacenter or is_vpn or is_resproxy,
+        "source": "scamalytics",
+        "checked_at": int(time.time()),
+    }
+
+
+def check_ip_purity_proxycheck(ip: str) -> dict:
+    """proxycheck.io v2, no key. 100 queries/day per source IP.
+
+    Fallback source. The seen/port parameters are deliberately not
+    used: asking "was this IP seen running a proxy recently" flags
+    nearly every VPNGate node and floods the panel with capped scores.
+    """
+    data = _purity_http_get_json(
+        f"https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1"
+    )
+    if data.get("status") == "denied":
+        raise PurityQuotaError(str(data.get("message") or "proxycheck.io 今日免费额度用完"))
+    if data.get("status") != "ok":
+        raise RuntimeError(f"proxycheck.io 返回异常: {data.get('status')}")
+    entry = data.get(ip) or {}
+    risk = entry.get("risk")
+    risk = int(risk) if isinstance(risk, (int, float)) else 0
+    risk = max(0, min(100, risk))
+    proxy = str(entry.get("proxy") or "no").strip().lower() == "yes"
+    score = 100 - risk
+    if proxy:
+        score = min(score, 30)
+    raw_type = str(entry.get("type") or "")
+    type_cn = {
+        "Residential": "住宅IP",
+        "Business": "机房/企业",
+        "VPN": "VPN",
+        "TOR": "Tor",
+        "Compromised Server": "被控服务器",
+        "Attacker": "攻击源",
+    }.get(raw_type, raw_type or "未知")
+    return {
+        "score": score,
+        "label": purity_label(score),
+        "type": type_cn,
+        "risk": risk,
+        "proxy": proxy,
+        "source": "proxycheck.io",
+        "checked_at": int(time.time()),
+    }
+
+
+def check_ip_purity_ipapi(ip: str) -> dict:
+    """ip-api.com fallback (no key). Only proxy/hosting booleans."""
+    data = _purity_http_get_json(
+        f"http://ip-api.com/json/{ip}?fields=status,proxy,hosting,mobile"
+    )
+    if data.get("status") != "success":
+        raise RuntimeError(f"ip-api.com 返回异常: {data.get('status')}")
+    proxy = bool(data.get("proxy"))
+    hosting = bool(data.get("hosting"))
+    if proxy:
+        score, label, type_cn = 20, "高风险", "代理"
+    elif hosting:
+        score, label, type_cn = 50, "一般", "机房"
+    else:
+        score, label, type_cn = 100, "纯净", "住宅/普通"
+    return {
+        "score": score,
+        "label": label,
+        "type": type_cn,
+        "risk": 100 - score,
+        "proxy": proxy,
+        "source": "ip-api.com",
+        "checked_at": int(time.time()),
+    }
+
+
+def check_ip_purity(ip: str) -> dict:
+    """Scamalytics first when a key is configured (fraud-score based);
+    proxycheck.io next (has a real risk score); ip-api.com last resort.
+    A Scamalytics failure or exhausted local budget falls through to
+    proxycheck.io silently; proxycheck.io's own quota error still
+    propagates so callers stop hammering for the day."""
+    if scamalytics_configured():
+        try:
+            return check_ip_purity_scamalytics(ip)
+        except Exception:
+            pass
+    try:
+        return check_ip_purity_proxycheck(ip)
+    except PurityQuotaError:
+        raise
+    except Exception:
+        return check_ip_purity_ipapi(ip)
+
 def load_ui_config() -> dict[str, Any]:
     with lock:
         auth_file = DATA_DIR / "ui_auth.json"
@@ -377,6 +677,7 @@ def load_ui_config() -> dict[str, Any]:
             "routing_mode": "auto",
             "force_country": "",
             "routing_ip_type": "all",
+            "probe_concurrency": 3,
             "connection_enabled": True,
             "fixed_node_id": "",
             "favorite_node_ids": [],
@@ -393,7 +694,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries"]:
+                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries"]:
                     if key not in data:
                         updated = True
             except (OSError, ValueError, AttributeError) as exc:
@@ -431,6 +732,11 @@ def load_ui_config() -> dict[str, Any]:
             normalized_proxy_port = fallback_proxy_port
         if normalized_proxy_port != config.get("proxy_port"):
             config["proxy_port"] = normalized_proxy_port
+            updated = True
+
+        normalized_probe_concurrency = bounded_int(config.get("probe_concurrency"), 3, 1, 10)
+        if normalized_probe_concurrency != config.get("probe_concurrency"):
+            config["probe_concurrency"] = normalized_probe_concurrency
             updated = True
 
         normalized_discovery_countries = normalize_discovery_countries(config.get("discovery_countries"))
@@ -594,6 +900,7 @@ def get_state() -> dict[str, Any]:
     state["routing_mode"] = ui_cfg.get("routing_mode", "auto")
     state["force_country"] = ui_cfg.get("force_country", "")
     state["routing_ip_type"] = ui_cfg.get("routing_ip_type", "all")
+    state["probe_concurrency"] = ui_cfg.get("probe_concurrency", 3)
     state["connection_enabled"] = ui_cfg.get("connection_enabled", True)
     state["fixed_node_id"] = ui_cfg.get("fixed_node_id", "")
     state["favorite_node_ids"] = ui_cfg.get("favorite_node_ids", [])
@@ -1010,6 +1317,7 @@ def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
         "ping": parse_int(row.get("Ping")),
         "speed": parse_int(row.get("Speed")),
         "sessions": parse_int(row.get("NumVpnSessions")),
+        "uptime_ms": parse_int(row.get("Uptime")),
         "owner": "",
         "asn": "",
         "as_name": "",
@@ -1827,6 +2135,7 @@ def probe_priority_key(node: dict[str, Any]) -> tuple[int, int, int, int]:
     return (
         ping,
         -parse_int(node.get("score")),
+        -parse_int(node.get("uptime_ms")),
         -parse_int(node.get("speed")),
         parse_int(node.get("sessions")),
     )
@@ -1920,6 +2229,45 @@ def test_config_path(node_id: str) -> Path:
     safe_id = safe_name(node_id)
     return CONFIG_DIR / f".test_{safe_id}_{uuid.uuid4().hex}.ovpn"
 
+def probe_concurrency_limit() -> int:
+    """Read the shared OpenVPN probe limit; settings changes take effect immediately."""
+    try:
+        value = load_ui_config().get("probe_concurrency")
+    except Exception:
+        value = None
+    return bounded_int(value, 3, 1, 10)
+
+class ProbeBudget:
+    """Bound simultaneous node probes across scans, manual checks, and switch preflights."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._in_use = 0
+        self._priority_waiters = 0
+
+    @contextlib.contextmanager
+    def acquire(self, priority: bool = False):
+        with self._condition:
+            if priority:
+                self._priority_waiters += 1
+            try:
+                while self._in_use >= probe_concurrency_limit() or (
+                    not priority and self._priority_waiters > 0
+                ):
+                    self._condition.wait(timeout=1.0)
+                self._in_use += 1
+            finally:
+                if priority:
+                    self._priority_waiters -= 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._in_use = max(0, self._in_use - 1)
+                self._condition.notify_all()
+
+probe_budget = ProbeBudget()
+
 def test_node_by_id(node_id: str) -> dict[str, Any]:
     results = test_multiple_nodes([node_id])
     if not results:
@@ -1959,15 +2307,18 @@ def probe_candidate(n_info: dict[str, Any]) -> dict[str, Any]:
             "probed_at": time.time(),
         }
 
-    latency = vpn_utils.ping_latency_ms(h, p)
-    tun_idx = None
     try:
-        tun_idx = get_free_test_index()
-        dev_name = f"tun{tun_idx}"
-        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
+        with probe_budget.acquire():
+            latency = vpn_utils.ping_latency_ms(h, p)
+            tun_idx = None
+            try:
+                tun_idx = get_free_test_index()
+                dev_name = f"tun{tun_idx}"
+                ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
+            finally:
+                if tun_idx is not None:
+                    release_test_index(tun_idx)
     finally:
-        if tun_idx is not None:
-            release_test_index(tun_idx)
         try:
             if temp_path.exists():
                 temp_path.unlink()
@@ -2076,6 +2427,143 @@ def schedule_background_refill() -> bool:
         background_refill_thread.start()
         return True
 
+PURITY_SWITCH_LIVE_CHECK_LIMIT = 5
+
+
+def uptime_bucket(node: dict[str, Any]) -> int:
+    """Stability tier from VPNGate-reported uptime: 0 best, 3 unknown.
+
+    Buckets (not raw milliseconds) so a few extra hours never outweigh a
+    large latency gap, while a node alive for a week-plus still beats one
+    that appeared an hour ago at equal purity.
+    """
+    uptime_ms = parse_int(node.get("uptime_ms"))
+    if uptime_ms >= 7 * 24 * 3600 * 1000:
+        return 0
+    if uptime_ms >= 24 * 3600 * 1000:
+        return 1
+    if uptime_ms > 0:
+        return 2
+    return 3
+
+
+def sort_candidates_purity_first(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order failover candidates: purity first, then uptime tier, then latency.
+
+    Purity scores come from the 7-day purity cache (keyed by IP). Up to
+    PURITY_SWITCH_LIVE_CHECK_LIMIT candidates without a fresh cached score
+    (chosen by lowest latency) are checked live so a failover is not decided
+    blind; results are written back to the cache. Candidates whose purity is
+    still unknown sort after every scored candidate, ordered by uptime tier
+    then latency. Within equal purity, longer-lived nodes win: a node that
+    has stayed up for days is far less likely to drop and force an IP change
+    mid-session than one that just appeared.
+    """
+    if not candidates:
+        return candidates
+    cache = load_purity_cache()
+    now_ts = int(time.time())
+
+    def cached_score(node: dict[str, Any]) -> int | None:
+        entry = cache.get(str(node.get("ip") or ""))
+        if purity_entry_fresh(entry, now_ts):
+            score = entry.get("score")
+            if isinstance(score, (int, float)):
+                return int(score)
+        return None
+
+    missing = [n for n in candidates if cached_score(n) is None]
+    missing.sort(key=lambda n: parse_int(n.get("latency_ms")) or 999999)
+    checked = 0
+    dirty = False
+    for node in missing:
+        if checked >= PURITY_SWITCH_LIVE_CHECK_LIMIT:
+            break
+        ip = str(node.get("ip") or "")
+        if not ip:
+            continue
+        checked += 1
+        try:
+            result = check_ip_purity(ip)
+        except PurityQuotaError:
+            break
+        except Exception:
+            continue
+        cache[ip] = result
+        dirty = True
+    if dirty:
+        save_purity_cache(cache)
+
+    def sort_key(node: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        score = cached_score(node)
+        latency = parse_int(node.get("latency_ms")) or 999999
+        bucket = uptime_bucket(node)
+        if score is None:
+            return (1, 0, bucket, latency, 0)
+        return (0, -score, bucket, latency, -parse_int(node.get("score")))
+
+    return sorted(candidates, key=sort_key)
+
+
+PURITY_AUTO_CHECK_LIMIT = 8
+
+
+def auto_check_purity(nodes: list[dict[str, Any]]) -> int:
+    """Background purity sweep, run at the end of each maintenance cycle.
+
+    Live-checks available nodes that have no fresh cached purity score,
+    lowest latency first, at most PURITY_AUTO_CHECK_LIMIT per cycle so
+    the data sources' free quotas are spent gradually
+    and never on nodes that failed their connectivity probe. Results go
+    into the same 7-day cache the panel and the failover sorter read.
+    Returns how many nodes were newly checked.
+    """
+    cache = load_purity_cache()
+    now_ts = int(time.time())
+
+    def has_fresh_score(node: dict[str, Any]) -> bool:
+        entry = cache.get(str(node.get("ip") or ""))
+        if purity_entry_fresh(entry, now_ts):
+            return isinstance(entry.get("score"), (int, float))
+        return False
+
+    pending = [
+        n for n in nodes
+        if not n.get("active")
+        and n.get("probe_status") == "available"
+        and str(n.get("ip") or "")
+        and not has_fresh_score(n)
+    ]
+    pending.sort(key=lambda n: parse_int(n.get("latency_ms")) or 999999)
+
+    newly = 0
+    dirty = False
+    attempts = 0
+    for node in pending:
+        if attempts >= PURITY_AUTO_CHECK_LIMIT:
+            break
+        ip = str(node.get("ip") or "")
+        attempts += 1
+        try:
+            with probe_budget.acquire():
+                result = check_ip_purity(ip)
+        except PurityQuotaError:
+            print("[纯净度] 纯净度检测额度已用完，后台自动检测本轮停止", flush=True)
+            log_to_json("WARNING", "Purity", "纯净度检测额度已用完，后台自动检测本轮停止")
+            break
+        except Exception:
+            continue
+        cache[ip] = result
+        dirty = True
+        newly += 1
+    if dirty:
+        save_purity_cache(cache)
+    if newly:
+        msg = f"后台纯净度自动检测：本轮新检测 {newly} 个可用节点"
+        print(f"[纯净度] {msg}", flush=True)
+        log_to_json("INFO", "Purity", msg)
+    return newly
+
 def auto_switch_node(attempt: int = 0) -> None:
     if attempt >= 3:
         print("[自动切换] 连续切换失败已达 3 次，停止切换以防止主线程死锁，将在后台重新加载节点...", flush=True)
@@ -2105,8 +2593,8 @@ def auto_switch_node(attempt: int = 0) -> None:
             and not n.get("active")
         ]
         candidates = apply_routing_filters(candidates, ui_cfg)
-            
-        candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+
+    candidates = sort_candidates_purity_first(candidates)
         
     if candidates:
         next_node = candidates[0]
@@ -2206,16 +2694,17 @@ def connect_node(node_id: str, *, automatic: bool = False) -> str:
             set_state(active_node_latency="切换预检", last_check_message="正在保持当前连接并预检目标节点...")
             test_index = None
             try:
-                test_index = get_free_test_index()
-                preflight_ok, preflight_message, _ = run_openvpn_until_ready(
-                    str(config_path),
-                    keep_alive=False,
-                    route_nopull=True,
-                    timeout=12,
-                    dev=f"tun{test_index}",
-                    cancel_event=cancel_event,
-                    track_pending=True,
-                )
+                with probe_budget.acquire(priority=True):
+                    test_index = get_free_test_index()
+                    preflight_ok, preflight_message, _ = run_openvpn_until_ready(
+                        str(config_path),
+                        keep_alive=False,
+                        route_nopull=True,
+                        timeout=12,
+                        dev=f"tun{test_index}",
+                        cancel_event=cancel_event,
+                        track_pending=True,
+                    )
             finally:
                 if test_index is not None:
                     release_test_index(test_index)
@@ -2419,7 +2908,11 @@ def connect_first_verified() -> None:
                 ready = [n for n in ready if n["id"] == cfg.get("fixed_node_id")]
             if not ready:
                 return
-            nid = min(ready, key=lambda n: (parse_int(n.get("latency_ms")) or 999999, n["id"]))["id"]
+            nid = min(ready, key=lambda n: (
+                parse_int(n.get("latency_ms")) or 999999,
+                -parse_int(n.get("uptime_ms")),
+                n["id"],
+            ))["id"]
         tried.add(nid)
         try:
             connect_node(nid, automatic=True)
@@ -2496,6 +2989,10 @@ def maintain_valid_nodes(force: bool = False, *, startup_preference: str | None 
                 message += f"。检测已暂停：{problem}"
             set_state(last_check_at=time.time(), last_check_message=message, valid_nodes=available,
                       scan_phase="paused" if problem else "complete", scan_message=message)
+        try:
+            auto_check_purity(rows)
+        except Exception as exc:
+            log_to_json("WARNING", "Purity", f"后台纯净度检测跳过: {exc}")
         verified_node_wakeup.set()
         return message
     finally:
@@ -3178,9 +3675,10 @@ INDEX_HTML = r"""<!doctype html>
     .node-table thead th { position: sticky; top: 0; z-index: 1; font-size: 12px; font-weight: 500; color: #a9b6c9; background: #172130; }
     .node-table th:first-child, .node-table td:first-child { padding-left: 20px; }
     .node-table th:last-child, .node-table td:last-child { text-align: right; padding-right: 20px; }
-    .node-col { width: 45%; }
-    .state-col { width: 20%; }
-    .latency-col { width: 19%; }
+    .node-col { width: 35%; }
+    .state-col { width: 17%; }
+    .purity-col { width: 13%; }
+    .latency-col { width: 17%; }
     .node-table .active-row { background: #14252a; }
     .node-table .empty-row { padding-block: 30px; color: var(--text-secondary); text-align: center; font-size: 14px; }
     .node-link { display: flex; flex-direction: column; align-items: start; gap: 3px; max-width: 100%; min-height: 42px; padding: 3px 0; border: 0; background: transparent; text-align: left; }
@@ -3314,9 +3812,10 @@ INDEX_HTML = r"""<!doctype html>
       .toolbar { display: grid; grid-template-columns: 1fr 1fr; padding: 0 12px 12px; }
       .country-filter { grid-column: 1; grid-row: 1; width: 100%; }
       .country-filter-panel { width: min(280px, calc(100vw - 68px)); }
-      .node-col { width: 39%; }
-      .state-col { width: 20%; }
-      .latency-col { width: 22%; }
+      .node-col { width: 32%; }
+      .state-col { width: 16%; }
+      .purity-col { width: 15%; }
+      .latency-col { width: 18%; }
       .node-table th, .node-table td { padding: 6px 3px; }
       .node-table th:first-child, .node-table td:first-child { padding-left: 10px; }
       .node-table th:last-child, .node-table td:last-child { padding-right: 10px; }
@@ -3634,9 +4133,9 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <table class="node-table">
       <caption class="sr-only">节点列表，选择节点名称可查看详情</caption>
-      <colgroup><col class="node-col"><col class="state-col"><col class="latency-col"><col></colgroup>
-      <thead><tr><th scope="col">国家 / 节点</th><th scope="col">状态</th><th scope="col">延迟</th><th scope="col">操作</th></tr></thead>
-      <tbody id="rows"><tr><td colspan="4" class="empty-row">正在读取节点…</td></tr></tbody>
+      <colgroup><col class="node-col"><col class="state-col"><col class="purity-col"><col class="latency-col"><col></colgroup>
+      <thead><tr><th scope="col">国家 / 节点</th><th scope="col">状态</th><th scope="col">纯净度</th><th scope="col">延迟</th><th scope="col">操作</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="5" class="empty-row">正在读取节点…</td></tr></tbody>
     </table>
     <div id="pagination_container" class="pagination-container" hidden>
       <span id="page_range"></span>
@@ -3648,7 +4147,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-content" tabindex="-1">
       <div class="dialog-head"><h3 id="node_modal_title">节点详情</h3><button type="button" onclick="hideModal('node_modal')">关闭</button></div>
       <dl id="node_detail" class="detail-list"></dl>
-      <div class="dialog-actions"><button id="detail_favorite" type="button">收藏</button><button id="detail_test" type="button">复测节点</button></div>
+      <div class="dialog-actions"><button id="detail_favorite" type="button">收藏</button><button id="detail_test" type="button">复测节点</button><button id="detail_purity" type="button">检测纯净度</button></div>
     </div>
   </div>
   <div id="scope_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scope_title" aria-hidden="true">
@@ -3727,6 +4226,32 @@ INDEX_HTML = r"""<!doctype html>
         <div class="form-group" style="margin-bottom: 16px;">
           <label class="form-label" for="net_proxy_port">HTTP/SOCKS5 代理出站端口</label>
           <input type="number" id="net_proxy_port" class="input-field" required min="1024" max="65535" placeholder="7928">
+        </div>
+
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label" for="net_probe_concurrency">节点探测并发数</label>
+          <input type="number" id="net_probe_concurrency" class="input-field" required min="1" max="10" placeholder="3">
+          <div style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;">同时运行的 OpenVPN 探测上限。内存较小的服务器建议设为 1–3；超过上限的探测会排队。修改后立即生效。</div>
+        </div>
+
+        <div style="border-top: 1px dashed rgba(255,255,255,0.08); padding-top: 16px; margin-bottom: 16px;">
+          <div class="form-group" style="margin-bottom: 12px;">
+            <label class="form-label" for="scamalytics_user">Scamalytics API 用户名（可选）</label>
+            <input type="text" id="scamalytics_user" class="input-field" autocomplete="off" placeholder="留空保持当前值">
+          </div>
+          <div class="form-group" style="margin-bottom: 12px;">
+            <label class="form-label" for="scamalytics_key">Scamalytics API Key（可选）</label>
+            <input type="password" id="scamalytics_key" class="input-field" autocomplete="new-password" placeholder="留空保持当前 Key">
+          </div>
+          <div class="form-group" style="margin-bottom: 12px;">
+            <label class="form-label" for="scamalytics_host">API 主机</label>
+            <input type="text" id="scamalytics_host" class="input-field" autocomplete="off" placeholder="api.scamalytics.com">
+          </div>
+          <div id="scamalytics_status" role="status" aria-live="polite" style="font-size: 12px; color: var(--text-secondary); margin-bottom: 10px;"></div>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" id="scamalytics_save" onclick="saveScamalyticsConfig()">保存纯净度数据源</button>
+            <button type="button" id="scamalytics_clear" onclick="clearScamalyticsConfig()">清除面板配置</button>
+          </div>
         </div>
 
         <div style="border-top: 1px dashed rgba(255,255,255,0.08); padding-top: 16px; margin-bottom: 16px;">
@@ -4181,6 +4706,13 @@ function nodeLatencyHtml(node) {
   return "-";
 }
 
+function nodePurityHtml(node) {
+  const purity = node && node.purity;
+  if (!purity || !Number.isFinite(Number(purity.score))) return '<span class="muted">未检测</span>';
+  const score = Math.max(0, Math.min(100, Math.round(Number(purity.score))));
+  return `<span title="${esc(purity.source || "纯净度数据源")}">${score} · ${esc(purity.label || "已检测")}</span>`;
+}
+
 function updateCountryFilterLabel() {
   const label = $("country_filter_label");
   if (!label) return;
@@ -4432,7 +4964,7 @@ function createNodeRow(id) {
   const row = document.createElement("tr");
   row.dataset.nodeId = id;
   row.innerHTML = `<td><button type="button" class="node-link" data-action="detail" aria-haspopup="dialog"><span class="node-name"></span><span class="node-address"></span></button></td>
-    <td><span class="badge"></span></td><td></td><td><button type="button" class="switch-btn" data-action="connect">切换</button><span class="current-marker" hidden>—</span></td>`;
+    <td><span class="badge"></span></td><td></td><td></td><td><button type="button" class="switch-btn" data-action="connect">切换</button><span class="current-marker" hidden>—</span></td>`;
   return row;
 }
 
@@ -4452,7 +4984,8 @@ function updateNodeRow(row, node) {
   row.classList.toggle("active-row", Boolean(node.active));
   badge.className = "badge " + (node.active ? "available" : status);
   setText(badge, node.active ? "已连接" : pending ? "切换中" : translateStatus(status));
-  setHtmlIfChanged(row.cells[2], nodeLatencyHtml(node));
+  setHtmlIfChanged(row.cells[2], nodePurityHtml(node));
+  setHtmlIfChanged(row.cells[3], nodeLatencyHtml(node));
   connect.disabled = node.active || status !== "available" || state.is_connecting;
   connect.hidden = Boolean(node.active);
   connect.nextElementSibling.hidden = !node.active;
@@ -4475,7 +5008,7 @@ function renderRows(page, emptyMessage) {
     const empty = previous.get(undefined) || body.insertRow();
     previous.delete(undefined);
     const cell = empty.cells[0] || empty.insertCell();
-    cell.colSpan = 4; cell.className = "empty-row";
+    cell.colSpan = 5; cell.className = "empty-row";
     setText(cell, emptyMessage);
   }
   previous.forEach(row => row.remove());
@@ -4526,6 +5059,8 @@ function renderNodeDetail() {
     ["节点申报国家", translateCountry(n.country)], ["节点入口", nodeAddress(n)],
     ["状态", n.active ? "已连接" : translateStatus(busy ? "testing" : n.probe_status)],
     ["本机实测", n.latency_ms > 0 ? `${n.latency_ms} ms` : "暂无"],
+    ["节点存活", formatNodeUptime(n.uptime_ms)],
+    ["IP 纯净度", n.purity && Number.isFinite(Number(n.purity.score)) ? `${n.purity.score}/100（${n.purity.label || "已检测"}）` : "尚未检测"],
     ["IP 位置", n.location], ["运营商", n.owner || n.as_name], ["ASN", n.asn], ["IP 类型", ipTypeLabel(n)],
     ["查询来源", (n.ip_type_sources || []).join("、")],
     ["查询说明", n.ip_type_reason === "last_known_metadata" ? "暂时无法查询，以上为上次的归属资料。" : ""],
@@ -4537,9 +5072,20 @@ function renderNodeDetail() {
   setText($("detail_favorite"), favorite ? "取消收藏" : "收藏节点");
   $("detail_test").disabled = !n || busy || n.active || state.maintenance_running || state.is_connecting;
   setText($("detail_test"), busy ? "检测中…" : "复测节点");
+  $("detail_purity").disabled = !n || !n.ip || purityCheckingIds.has(detailNodeId);
+  setText($("detail_purity"), purityCheckingIds.has(detailNodeId) ? "检测中…" : "检测纯净度");
+}
+function formatNodeUptime(value) {
+  const totalMinutes = Math.floor((Number(value) || 0) / 60000);
+  if (totalMinutes <= 0) return "未知";
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  return days ? `${days}天 ${hours}小时` : hours ? `${hours}小时 ${minutes}分钟` : `${minutes}分钟`;
 }
 $("detail_favorite").onclick = event => toggleFavorite(detailNodeId, event);
 $("detail_test").onclick = () => testNode(detailNodeId);
+$("detail_purity").onclick = () => checkNodePurity(detailNodeId);
 
 // Hook up page buttons events
 $("btn_first_page").onclick = () => { currentPage = 1; render(); };
@@ -4566,7 +5112,7 @@ async function testNode(id) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id })
-    }, 45000);
+    }, 20000);
     const result = await readJsonResponse(response, "节点检测失败");
     if (result.ok && result.node) await load();
   } catch (e) {
@@ -4574,6 +5120,33 @@ async function testNode(id) {
   } finally {
     testingNodeIds.delete(id);
     render();
+  }
+}
+
+const purityCheckingIds = new Set();
+async function checkNodePurity(id) {
+  if (purityCheckingIds.has(id)) return;
+  purityCheckingIds.add(id);
+  renderNodeDetail();
+  try {
+    const response = await fetchWithTimeout("./api/check_purity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: [id] })
+    }, 45000);
+    const result = await readJsonResponse(response, "纯净度检测失败");
+    const entry = result.results && result.results[id];
+    if (!response.ok || !result.ok || !entry || entry.error) {
+      throw new Error(entry?.error === "quota" ? "纯净度数据源今日额度已用完" : entry?.error || result.error || "请稍后重试");
+    }
+    const node = nodes.find(item => item.id === id);
+    if (node) node.purity = entry;
+    renderNodeDetail();
+  } catch (error) {
+    alert("纯净度检测失败: " + (error.message || "未知错误"));
+  } finally {
+    purityCheckingIds.delete(id);
+    renderNodeDetail();
   }
 }
 
@@ -5086,6 +5659,7 @@ function openNetworkModal() {
   
   if (state) {
     $("net_proxy_port").value = state.proxy_port || 7928;
+    $("net_probe_concurrency").value = state.probe_concurrency || 3;
     const mode = state.routing_mode || "auto";
     const ipType = state.routing_ip_type || "all";
     
@@ -5095,6 +5669,70 @@ function openNetworkModal() {
   
   populateRoutingCountries();
   showModal("network_modal", "#net_proxy_port");
+  loadScamalyticsConfig();
+}
+
+async function loadScamalyticsConfig() {
+  const status = $("scamalytics_status");
+  try {
+    const response = await fetchWithTimeout("./api/scamalytics_config", {}, 10000);
+    const data = await readJsonResponse(response, "读取纯净度数据源失败");
+    if (!response.ok || !data.ok) throw new Error(data.error || "读取失败");
+    $("scamalytics_user").value = data.user || "";
+    $("scamalytics_host").value = data.host || "api.scamalytics.com";
+    $("scamalytics_key").value = "";
+    $("scamalytics_key").placeholder = data.key_masked ? `已配置 ${data.key_masked}，留空保持不变` : "留空则不配置 API Key";
+    status.textContent = `${data.source === "panel" ? "面板配置" : data.source === "env" ? "环境变量" : "未配置"} · 今日已用 ${data.daily_used}/${data.daily_limit} 次`;
+  } catch (error) {
+    status.textContent = error.message || "无法读取纯净度数据源配置";
+  }
+}
+
+async function saveScamalyticsConfig() {
+  const status = $("scamalytics_status");
+  const button = $("scamalytics_save");
+  button.disabled = true;
+  try {
+    const response = await fetchWithTimeout("./api/scamalytics_config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user: $("scamalytics_user").value.trim(),
+        key: $("scamalytics_key").value,
+        host: $("scamalytics_host").value.trim()
+      })
+    }, 15000);
+    const data = await readJsonResponse(response, "保存纯净度数据源失败");
+    if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
+    status.textContent = "纯净度数据源已保存并立即生效";
+    await loadScamalyticsConfig();
+  } catch (error) {
+    status.textContent = error.message || "保存失败，请检查输入";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function clearScamalyticsConfig() {
+  if (!window.confirm("清除面板保存的 Scamalytics 配置？若设置了环境变量，将继续使用环境变量。")) return;
+  const status = $("scamalytics_status");
+  const button = $("scamalytics_clear");
+  button.disabled = true;
+  try {
+    const response = await fetchWithTimeout("./api/scamalytics_config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear: true })
+    }, 15000);
+    const data = await readJsonResponse(response, "清除纯净度数据源失败");
+    if (!response.ok || !data.ok) throw new Error(data.error || "清除失败");
+    status.textContent = "面板配置已清除";
+    await loadScamalyticsConfig();
+  } catch (error) {
+    status.textContent = error.message || "清除失败";
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function closeNetworkModal() {
@@ -5111,12 +5749,19 @@ async function saveNetwork(e) {
   successDiv.style.display = "none";
   
   const proxyPort = parseInt($("net_proxy_port").value);
+  const probeConcurrency = parseInt($("net_probe_concurrency").value);
   const routingMode = $("net_routing_mode").value;
   const forceCountry = $("net_force_country").value;
   const routingIpType = $("net_routing_ip_type").value;
   
   if (isNaN(proxyPort) || proxyPort < 1024 || proxyPort > 65535) {
     errorDivEl.textContent = "代理出站端口范围必须在 1024 至 65535 之间";
+    errorDivEl.style.display = "block";
+    return;
+  }
+
+  if (!Number.isInteger(probeConcurrency) || probeConcurrency < 1 || probeConcurrency > 10) {
+    errorDivEl.textContent = "节点探测并发数必须是 1 至 10 之间的整数";
     errorDivEl.style.display = "block";
     return;
   }
@@ -5147,6 +5792,7 @@ async function saveNetwork(e) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         proxy_port: proxyPort,
+        probe_concurrency: probeConcurrency,
         routing_mode: routingMode,
         force_country: forceCountry,
         routing_ip_type: routingIpType
@@ -5867,6 +6513,12 @@ class Handler(BaseHTTPRequestHandler):
                         ).start()
                     if last_active_latency > 0:
                         active_node["latency_ms"] = last_active_latency
+            purity_cache = load_purity_cache()
+            now_ts = int(time.time())
+            for node in nodes:
+                entry = purity_cache.get(str(node.get("ip") or ""))
+                if purity_entry_fresh(entry, now_ts):
+                    node["purity"] = entry
             stripped_nodes = []
             for n in sort_all_nodes(nodes):
                 stripped = n.copy()
@@ -5875,6 +6527,8 @@ class Handler(BaseHTTPRequestHandler):
                 stripped_nodes.append(stripped)
             connection_state["valid_nodes"] = sum(n.get("probe_status") == "available" for n in nodes)
             self.send_json({"nodes": stripped_nodes, "state": connection_state, "revision": revision})
+        elif effective_path == "/api/scamalytics_config":
+            self.send_json({"ok": True, **scamalytics_config_response()})
         elif effective_path == "/api/check_update":
             try:
                 self.send_json(check_latest_release())
@@ -6164,6 +6818,16 @@ class Handler(BaseHTTPRequestHandler):
                 routing_mode = str(payload.get("routing_mode") or "auto").strip()
                 force_country = normalize_routing_country(payload.get("force_country"), read_nodes())
                 routing_ip_type = str(payload.get("routing_ip_type") or "all").strip()
+                probe_concurrency_raw = payload.get("probe_concurrency")
+                probe_concurrency_value: int | None = None
+                if probe_concurrency_raw is not None:
+                    try:
+                        probe_concurrency_value = int(probe_concurrency_raw)
+                        if not (1 <= probe_concurrency_value <= 10):
+                            raise ValueError()
+                    except (TypeError, ValueError):
+                        self.send_json({"ok": False, "error": "节点探测并发数必须是 1 至 10 之间的整数"}, HTTPStatus.BAD_REQUEST)
+                        return
                 
                 try:
                     new_proxy_port_int = int(new_proxy_port)
@@ -6198,6 +6862,8 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg["routing_mode"] = routing_mode
                 ui_cfg["force_country"] = force_country
                 ui_cfg["routing_ip_type"] = routing_ip_type
+                if probe_concurrency_value is not None:
+                    ui_cfg["probe_concurrency"] = probe_concurrency_value
                 if routing_mode == "favorites":
                     ui_cfg["fav_fail_fallback"] = False
                 if routing_mode == "fixed_ip":
@@ -6220,6 +6886,33 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "restart_needed": False, "message": message})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        elif effective_path == "/api/scamalytics_config":
+            try:
+                payload = self.read_json_body(max_bytes=4096)
+                if payload.get("clear") is True:
+                    SCAMALYTICS_CONFIG_FILE.unlink(missing_ok=True)
+                    self.send_json({"ok": True, **scamalytics_config_response()})
+                    return
+
+                current = scamalytics_settings()
+                user = str(payload.get("user") or "").strip() or current["user"]
+                key = str(payload.get("key") or "").strip() or current["key"]
+                host = str(payload.get("host") or "").strip() or current["host"]
+                if len(user) > 256 or len(key) > 512:
+                    self.send_json({"ok": False, "error": "Scamalytics 凭据长度无效"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", host):
+                    self.send_json({"ok": False, "error": "API 主机格式无效"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not user or not key:
+                    self.send_json({"ok": False, "error": "需要同时提供 API 用户名和 Key"}, HTTPStatus.BAD_REQUEST)
+                    return
+                write_json(SCAMALYTICS_CONFIG_FILE, {"user": user, "key": key, "host": host})
+                self.send_json({"ok": True, **scamalytics_config_response()})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": "无法保存 Scamalytics 配置"}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/update_routing":
@@ -6354,6 +7047,55 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "nodes": tested_nodes})
                 finally:
                     maintenance_lock.release()
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/check_purity":
+            try:
+                payload = self.read_json_body(max_bytes=262144)
+                node_ids = payload.get("ids", [])
+                if not isinstance(node_ids, list):
+                    self.send_json({"ok": False, "error": "节点 ID 列表无效"}, HTTPStatus.BAD_REQUEST)
+                    return
+                node_ids = list(dict.fromkeys(str(node_id or "").strip() for node_id in node_ids if str(node_id or "").strip()))
+                if len(node_ids) > PURITY_BATCH_LIMIT:
+                    self.send_json({"ok": False, "error": f"单次最多检测 {PURITY_BATCH_LIMIT} 个节点"}, HTTPStatus.BAD_REQUEST)
+                    return
+
+                nodes_by_id = {str(node.get("id")): node for node in read_nodes() if node.get("id")}
+                cache = load_purity_cache()
+                now_ts = int(time.time())
+                results: dict[str, dict[str, Any]] = {}
+                quota_exceeded = False
+                cache_dirty = False
+                for node_id in node_ids:
+                    node = nodes_by_id.get(node_id)
+                    ip = str((node or {}).get("ip") or "")
+                    if not node or not ip:
+                        results[node_id] = {"error": "无IP"}
+                        continue
+                    cached = cache.get(ip)
+                    if purity_entry_fresh(cached, now_ts):
+                        results[node_id] = {**cached, "cached": True}
+                        continue
+                    if quota_exceeded:
+                        results[node_id] = {"error": "quota"}
+                        continue
+                    try:
+                        with probe_budget.acquire():
+                            entry = check_ip_purity(ip)
+                    except PurityQuotaError:
+                        quota_exceeded = True
+                        results[node_id] = {"error": "quota"}
+                        continue
+                    except Exception as exc:
+                        results[node_id] = {"error": str(exc)[:120]}
+                        continue
+                    cache[ip] = entry
+                    cache_dirty = True
+                    results[node_id] = {**entry, "cached": False}
+                if cache_dirty:
+                    save_purity_cache(cache)
+                self.send_json({"ok": True, "results": results, "quota_exceeded": quota_exceeded})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/disconnect":
